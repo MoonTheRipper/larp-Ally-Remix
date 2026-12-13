@@ -315,6 +315,20 @@ impl Account {
         self.pools.iter().map(|p| p[place as usize]).sum::<u64>() + self.free[place as usize]
     }
 
+    /// What of `own_used`, the system's count of the card's memory in use,
+    /// no pool of the layer's names. With no budget for memory shared with
+    /// the card (`shared_budget` 0: a UMA host, whose one segment group is
+    /// the local one) the layer's pools in the PC's memory are in that count
+    /// too, so they are taken out as well; on a card they are counted in the
+    /// shared group instead.
+    pub(crate) fn unpooled(&self, own_used: u64, shared_budget: u64) -> i64 {
+        let mut layer = self.total(Place::Card);
+        if shared_budget == 0 {
+            layer += self.total(Place::Pc);
+        }
+        own_used as i64 - layer as i64
+    }
+
     /// The pools at `place` with bytes, largest first.
     pub(crate) fn largest(&self, place: Place) -> Vec<(Pool, u64)> {
         let mut pools: Vec<(Pool, u64)> =
@@ -462,7 +476,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
                 mb(own[0]),
                 mb(shared[1]),
                 mb(shared[0]),
-                (own[1] as i64 - card as i64) / (1 << 20)
+                a.unpooled(own[1], shared[0]) / (1 << 20)
             )
         },
     );
@@ -554,8 +568,22 @@ fn continued(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EVERY, MOST, continued, take_pass, wanted};
+    use super::{Account, EVERY, MOST, N, Place, continued, take_pass, wanted};
     use std::sync::atomic::AtomicBool;
+
+    /// On a UMA host (no shared budget) the system's local count holds the
+    /// layer's PC-memory pools too, so they are not memory "in no pool";
+    /// on a card (a shared budget) only the card's pools are taken out.
+    #[test]
+    fn unpooled_takes_out_the_pcs_pools_only_without_a_shared_budget() {
+        let mut a = Account { pools: [[0; 2]; N], free: [10, 5], streamed_free: 0 };
+        a.pools[0][Place::Card as usize] = 100;
+        a.pools[0][Place::Pc as usize] = 30;
+        // 200 in use less card pools 100 + card free 10 + PC pools 30 + PC free 5.
+        assert_eq!(a.unpooled(200, 0), 55);
+        // A card with a shared budget: 200 less card pools 100 + card free 10.
+        assert_eq!(a.unpooled(200, 4096), 90);
+    }
 
     const E: u64 = EVERY.as_millis() as u64;
 

@@ -421,7 +421,7 @@ fn figures() -> Vec<Figure> {
         ));
         out.push(Figure {
             name: "on the card in no pool",
-            value: own[1] as i64 - card as i64,
+            value: a.unpooled(own[1], shared[0]),
             bytes: true,
         });
     }
