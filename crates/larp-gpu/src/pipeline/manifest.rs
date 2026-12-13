@@ -135,6 +135,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // Thread placement (`larp_hle` `placement`): which host cores the
+    // title's threads and the pipeline workers may run on. It is read only
+    // there and reaches no pipeline's description or translation, so an A/B
+    // of the placement modes keeps the manifest.
+    "LARP_CORES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1197,6 +1202,30 @@ mod tests {
                 assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
             }
         }
+    }
+
+    /// Thread placement only says which cores threads run on, so every
+    /// placement mode, in either spelling of the name, keeps the warm
+    /// manifest; a variable a description is made from still changes it.
+    #[test]
+    fn the_thread_placement_mode_keeps_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for key in ["LARP_CORES", "Larp_Cores"] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["fast", "ccd", "title", "free", "FREE", ""] {
+                let mut placed = base.clone();
+                placed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(placed.identity(), base.identity(), "{key}={value:?} changed the identity");
+                let entries = decode(&bytes, &placed.identity())
+                    .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+            }
+        }
+        // Positive control: replacements are what descriptions are made from.
+        let mut replaced = base.clone();
+        replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("0"))].into_iter()));
+        assert_ne!(replaced.identity(), base.identity(), "LARP_SHADER_REPLACE must stay in the identity");
     }
 
     /// The launchers' input mapping and button prompts (and the mouse and
