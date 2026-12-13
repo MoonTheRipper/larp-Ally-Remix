@@ -17,6 +17,13 @@ __pycache__/
 .xwin-cache/
 linux.env
 *.local.env
+# Local game and package paths for test runs (see game_dir.env.example)
+.env
+.env.local
+/*.env
+
+# Personal Claude Code settings
+.claude/settings.local.json
 
 # Local devenv / direnv state
 .devenv*
