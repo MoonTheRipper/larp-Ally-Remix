@@ -1426,6 +1426,12 @@ fn host_ram_floor_from(value: Option<&str>) -> u64 {
         .min(1 << 26)
 }
 
+/// Free physical RAM above the host RAM floor ([`host_ram_floor_mb`]), in
+/// bytes; `None` when RAM could not be asked.
+pub(crate) fn ram_above_floor() -> Option<u64> {
+    available_physical_ram().map(|a| a.saturating_sub(host_ram_floor_mb() << 20))
+}
+
 /// Whether new host copies may be made with `avail` bytes of free
 /// physical RAM: always when the floor is off or RAM could not be asked
 /// (an unanswerable host counts as room, as in Kelvaroq's gate).

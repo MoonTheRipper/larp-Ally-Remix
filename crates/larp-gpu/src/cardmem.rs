@@ -217,10 +217,23 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    // On UMA the card's memory is the PC's RAM, which the title and the
+    // system need too; the system's budget does not shrink as that runs out.
+    let ram_room = if host.is_uma() { crate::host::ram_above_floor() } else { None };
+    l.figures = host.video_memory().map(|[system, used, ..]| {
+        let budget = budget_of(system, asked, used, ram_room);
+        if budget < budget_of(system, asked, used, None) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "card memory: on unified memory the budget follows the RAM free above the host RAM floor \
+                     (LARP_HOST_RAM_FLOOR_MB): first held at {} MB of the system's {} MB (said once)",
+                    budget >> 20,
+                    system >> 20
+                )
+            });
+        }
+        Figures { budget, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
@@ -231,6 +244,15 @@ fn look() -> (Option<Figures>, u64) {
         add(LOOKS_OVER, 1);
     }
     (l.figures, l.heaps)
+}
+
+/// The budget the layer goes by: the system's, or the launch's (`asked`,
+/// 0 for none) where that is lower; and with `ram_room`, the RAM free above
+/// the host RAM floor on a UMA host, no more than the card's use plus that
+/// room, so the layer's pools give memory back before the system pages.
+fn budget_of(system: u64, asked: u64, used: u64, ram_room: Option<u64>) -> u64 {
+    let budget = if asked == 0 { system } else { system.min(asked) };
+    ram_room.map_or(budget, |room| budget.min(used.saturating_add(room)))
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -1110,6 +1132,24 @@ mod tests {
         assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
         // A large one a thirty-second.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
+    }
+
+    /// On UMA the budget is the card's use plus the RAM free above the
+    /// floor where that is less than the system's (or the launch's) budget;
+    /// with no RAM figure (a card, or RAM not asked) it is as before.
+    #[test]
+    fn a_uma_budget_follows_the_ram_left() {
+        const MB: u64 = 1 << 20;
+        // 7900 MB in use, 700 MB of RAM above the floor: 8600 MB.
+        assert_eq!(budget_of(11407 * MB, 0, 7900 * MB, Some(700 * MB)), 8600 * MB);
+        // Plenty of RAM: the system's budget holds.
+        assert_eq!(budget_of(11407 * MB, 0, 7900 * MB, Some(10_000 * MB)), 11407 * MB);
+        // No RAM below the floor: the use itself.
+        assert_eq!(budget_of(11407 * MB, 0, 7900 * MB, Some(0)), 7900 * MB);
+        // A card, or no RAM figure: the system's, or the launch's lower one.
+        assert_eq!(budget_of(11407 * MB, 0, 7900 * MB, None), 11407 * MB);
+        assert_eq!(budget_of(11407 * MB, 4096 * MB, 7900 * MB, None), 4096 * MB);
+        assert_eq!(budget_of(11407 * MB, 4096 * MB, 3000 * MB, Some(500 * MB)), 3500 * MB);
     }
 
     #[test]
