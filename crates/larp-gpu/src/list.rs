@@ -1337,7 +1337,6 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
-    start_part(this, crate::cardzones::START_BARRIERS);
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1357,6 +1356,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            crate::cardzones::start_part(list, crate::cardzones::START_BARRIERS);
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -2922,7 +2922,6 @@ extern "system" fn wait_value64(
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
-    start_part(this, crate::cardzones::START_BARRIERS);
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     if count > 0 {

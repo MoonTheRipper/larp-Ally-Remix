@@ -218,6 +218,9 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// Whether the last mark was the list's start or one of its parts
+    /// ([`START`], [`start_part`]).
+    at_start: std::sync::atomic::AtomicBool,
     marks: Mutex<Marks>,
 }
 
@@ -367,15 +370,16 @@ pub(crate) const START_COPIES: &str = "list start: copies";
 /// dispatch before it.
 #[inline(always)]
 pub(crate) fn start_part(list: &HostList, part: &'static str) {
-    if !on() {
-        return;
-    }
-    let scope = SCOPE.get();
-    let key_of = |name: &'static str| (name.as_ptr() as u64 ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    let now = list.zones.key.load(Ordering::Relaxed);
-    if [START, START_BARRIERS, START_CLEARS, START_COPIES].into_iter().any(|n| key_of(n) == now) {
+    if at_start(list) {
         own(list, part);
     }
+}
+
+/// Whether the card's time is summed and `list` has had nothing but its
+/// start's parts since its start (no draw or dispatch).
+#[inline(always)]
+pub(crate) fn at_start(list: &HostList) -> bool {
+    on() && list.zones.at_start.load(Ordering::Relaxed)
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -387,6 +391,7 @@ fn marked(
     name: Cow<'static, str>,
 ) {
     zones.key.store(key, Ordering::Relaxed);
+    zones.at_start.store(name.starts_with("list start"), Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
         m.on = times() || larp_tracy::connected();

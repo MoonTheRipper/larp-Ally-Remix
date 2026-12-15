@@ -1221,6 +1221,32 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// The card times' name of a title barrier call at a list's start, by the
+/// costliest kind of work in it: the layer's zeroing or depth twins, then a
+/// depth texture's layout, a render target's, a storage texture's, any
+/// other texture's, and global barriers alone.
+fn start_name(read: &Read) -> &'static str {
+    let any = |f: &dyn Fn(u32) -> bool| read.textures.iter().any(|t| f(t.layout[0]) || f(t.layout[1]));
+    if !(read.zeroed.is_empty() && read.copied.is_empty()) {
+        "list start: barrier: zeroing"
+    } else if !read.twins.is_empty() {
+        "list start: barrier: depth twins"
+    } else if any(&|l| matches!(l, 4 | 5)) {
+        "list start: barrier: depth layouts"
+    } else if any(&|l| l == 2) {
+        "list start: barrier: target layouts"
+    } else if any(&|l| matches!(l, 3 | 20)) {
+        "list start: barrier: storage layouts"
+    } else if any(&|l| l == LAYOUT_UNDEFINED) {
+        "list start: barrier: discards"
+    } else if !read.textures.is_empty() {
+        "list start: barrier: other texture layouts"
+    } else if !read.kept.is_empty() {
+        "list start: barrier: global only"
+    } else {
+        "list start: barrier: nothing"
+    }
+}
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1240,6 +1266,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.host_access();
         read.coalesce_globals();
+        if crate::cardzones::at_start(list) {
+            crate::cardzones::start_part(list, start_name(read));
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1616,7 +1645,9 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         // cleared, nothing restored): `read.textures` is recorded as it is,
         // no clone. A planned one records the scratch's rewritten entries.
         let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
+        crate::cardzones::start_part(list, "list start: zeroing: barrier");
         record(&list.list7, &read.kept, first);
+        crate::cardzones::start_part(list, "list start: zeroing: clears");
         for &i in &scratch.cleared {
             let t = &read.textures[i];
             // SAFETY: the texture is borrowed from `read.copies`, live for the call.
@@ -1629,6 +1660,7 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         {
             let (there, back) = copied_batch(&read.textures, &read.copied);
             if !there.is_empty() {
+                crate::cardzones::start_part(list, "list start: zeroing: copies");
                 record(&list.list7, &[], &there);
                 for t in &there {
                     // SAFETY: as above.
@@ -1639,6 +1671,7 @@ fn zero_textures(list: &HostList, read: &mut Read) {
             }
         }
         if !scratch.then.is_empty() {
+            crate::cardzones::start_part(list, "list start: zeroing: back to the title's layouts");
             record(&list.list7, &[], &scratch.then);
         }
         // Said once, and only when a clear was really recorded: a plan
