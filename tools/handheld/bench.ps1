@@ -42,7 +42,11 @@ param(
     # Longest wait from the start to the world.
     [int]$MaxLoadSeconds = 1800,
     # Only report on this run folder (its name under runs\): start nothing.
-    [string]$Report = ''
+    [string]$Report = '',
+    # Walk a fixed route while measuring (out and back on three headings,
+    # repeated) instead of standing still: more of the world, still the same
+    # input every run.
+    [switch]$Walk
 )
 
 Set-StrictMode -Version 3
@@ -153,7 +157,59 @@ Add-Type -Namespace LarpBench -Name Native -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);
+[DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
 '@
+
+# Virtual key and scan code of each movement key (controls.ini's defaults).
+$keys = @{ W = @(0x57, 0x11); A = @(0x41, 0x1E); S = @(0x53, 0x1F); D = @(0x44, 0x20) }
+
+function Send-KeyHold([string]$key, [int]$ms) {
+    $vk, $scan = $keys[$key]
+    [LarpBench.Native]::keybd_event([byte]$vk, [byte]$scan, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds $ms
+    [LarpBench.Native]::keybd_event([byte]$vk, [byte]$scan, 2, [UIntPtr]::Zero)
+}
+
+# A relative mouse move in small steps, as a hand turning the camera would.
+function Send-Turn([int]$dx) {
+    $step = if ($dx -lt 0) { -20 } else { 20 }
+    for ($i = 0; $i -lt [math]::Abs($dx / $step); $i++) {
+        [LarpBench.Native]::mouse_event(1, $step, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 10
+    }
+}
+
+# The route for -Walk until $seconds have passed: forward and back on the
+# starting heading, then turned right, then turned left, each turn undone.
+function Invoke-Walk([IntPtr]$window, [int]$seconds) {
+    try { Invoke-WalkLegs $window $seconds } finally { Clear-MovementKeys }
+}
+
+# Lets every movement key up. A run stopped while it held one leaves Windows
+# reporting it held, and the game then walks on by itself.
+function Clear-MovementKeys {
+    foreach ($k in $keys.Values) { [LarpBench.Native]::keybd_event([byte]$k[0], [byte]$k[1], 2, [UIntPtr]::Zero) }
+}
+
+function Invoke-WalkLegs([IntPtr]$window, [int]$seconds) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $legs = @(0, 600, -600)
+    while ($clock.Elapsed.TotalSeconds -lt $seconds) {
+        foreach ($turn in $legs) {
+            if ($clock.Elapsed.TotalSeconds -ge $seconds) { break }
+            if ([LarpBench.Native]::GetForegroundWindow() -ne $window) {
+                [LarpBench.Native]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+                [LarpBench.Native]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+                $null = [LarpBench.Native]::SetForegroundWindow($window)
+                Start-Sleep -Milliseconds 300
+            }
+            Send-Turn $turn
+            Send-KeyHold 'W' 5000
+            Send-KeyHold 'S' 5000
+            Send-Turn (-$turn)
+        }
+    }
+}
 
 function Send-Space([IntPtr]$window) {
     if ([LarpBench.Native]::GetForegroundWindow() -ne $window) {
@@ -191,6 +247,7 @@ function Close-Game {
 }
 
 if ([Diagnostics.Process]::GetProcessesByName('larp').Count) { throw 'larp is already running' }
+Clear-MovementKeys
 $marker = Join-Path $devRoot 'cache\safe-mode.marker'
 if (Test-Path -LiteralPath $marker) {
     # A crash left it: the next start would be Safe Mode, which measures nothing comparable.
@@ -244,9 +301,14 @@ while ($clock.Elapsed.TotalSeconds -lt $MaxLoadSeconds) {
 }
 
 if ($null -ne $worldAt) {
-    Write-Host ("[$Label] in the world after {0:F0} s; measuring" -f $worldAt)
+    Write-Host ("[$Label] in the world after {0:F0} s; measuring{1}" -f $worldAt, $(if ($Walk) { ' while walking' } else { '' }))
     # The world was seen within the last poll: settle and measure, with a margin.
-    Start-Sleep -Seconds ($SettleSeconds + $MeasureSeconds + 15)
+    if ($Walk) {
+        Start-Sleep -Seconds $SettleSeconds
+        Invoke-Walk (Get-GameWindow) ($MeasureSeconds + 15)
+    } else {
+        Start-Sleep -Seconds ($SettleSeconds + $MeasureSeconds + 15)
+    }
 } elseif ($gaveUp) {
     Write-Host "[$Label] gave up: $gaveUp"
 } else {
