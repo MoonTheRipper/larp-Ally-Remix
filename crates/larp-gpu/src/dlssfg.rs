@@ -1467,6 +1467,8 @@ struct OwnList {
     /// The picture its last run put into the window ([`Presenting::show`]);
     /// none for its other work.
     shown: Option<Shown>,
+    /// Its end on the card's clock, for midframe pacing ([`Presenting::drain_mid`]).
+    end: Option<crate::cardzones::EndStamp>,
 }
 
 /// What the card's time goes under (`crate::cardzones`) in the list that
@@ -1745,6 +1747,17 @@ struct Presenting {
     showing: Option<Shown>,
 }
 
+/// The time of the CPU's at which timestamp `end` was taken on a queue
+/// whose clock reads `card` at `now` and runs at `hz` (`clock`): `now`
+/// less the ticks between. `now` where there is no timestamp (0: none
+/// written), no clock, or a timestamp past the clock's reading.
+fn on_cpu_clock(now: Instant, end: Option<u64>, clock: Option<(u64, u64)>) -> Instant {
+    end.zip(clock)
+        .filter(|&(end, (card, hz))| end != 0 && end <= card && hz != 0)
+        .and_then(|(end, (card, hz))| now.checked_sub(Duration::from_secs_f64((card - end) as f64 / hz as f64)))
+        .unwrap_or(now)
+}
+
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
 static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
@@ -1880,19 +1893,6 @@ impl Midframe {
                 }
             }
             self.last_gpu_kept = Some(now);
-        }
-    }
-
-    fn drain_completed(&mut self, fence: &ID3D12Fence) {
-        // SAFETY: our fence.
-        let done = unsafe { fence.GetCompletedValue() };
-        let now = Instant::now();
-        while let Some(&(val, is_gen, injected)) = self.observe.front() {
-            if done < val {
-                break;
-            }
-            self.observe.pop_front();
-            self.record_gpu_completion(now, is_gen, injected);
         }
     }
 }
@@ -2086,6 +2086,28 @@ impl Presenting {
         })
     }
 
+    /// Midframe pacing's pictures that have run, to [`Midframe`] in the
+    /// order they ran, each at its list's end on the card's clock (made a
+    /// time of the CPU's by the queue's clock now), or at `now` where no
+    /// timestamp is left (its list ran again, or none was taken).
+    fn drain_mid(&mut self, host: &Host) {
+        // SAFETY: our fence.
+        let done = unsafe { self.fence.GetCompletedValue() };
+        if self.mid.observe.front().is_none_or(|&(value, ..)| done < value) {
+            return;
+        }
+        let now = Instant::now();
+        let clock = host.queue_clock(crate::queues::GRAPHICS).filter(|&(_, hz)| hz != 0);
+        while let Some(&(value, is_gen, injected)) = self.mid.observe.front() {
+            if done < value {
+                break;
+            }
+            self.mid.observe.pop_front();
+            let end = self.lists.iter().find(|l| l.sent == value).and_then(|l| l.end.as_ref()).map(|e| e.read());
+            self.mid.record_gpu_completion(on_cpu_clock(now, end, clock), is_gen, injected);
+        }
+    }
+
     /// With the card's time summed (`crate::cardzones::times`): every list
     /// of ours that has run lands its marks, in the order the lists ran.
     /// (A list landed already lands nothing.)
@@ -2115,6 +2137,10 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        // (Before a list that has run is taken again: its end is read.)
+        if midframe_on(host) {
+            self.drain_mid(host);
+        }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -2136,6 +2162,7 @@ impl Presenting {
                             sent: 0,
                             zones: Default::default(),
                             shown: None,
+                            end: None,
                         })
                     })()
                 };
@@ -2161,6 +2188,14 @@ impl Presenting {
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
                 record(&own.list, &own.zones);
+                if midframe_on(host) {
+                    if own.end.is_none() {
+                        own.end = crate::cardzones::EndStamp::new();
+                    }
+                    if let Some(end) = &own.end {
+                        end.record(&own.list);
+                    }
+                }
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
                 host.run_own(&own.list, &self.fence, self.sent + 1)
@@ -4096,7 +4131,7 @@ fn pacer() {
         if let Some(p) = presenting.as_mut() {
             p.land();
             if midframe_on(host) {
-                p.mid.drain_completed(&p.fence);
+                p.drain_mid(host);
             }
         }
         // The first generated picture not yet made: once the card has made
@@ -4144,7 +4179,7 @@ fn pacer() {
                 }
             } else {
                 // Not on the events while the midframe pacer times completions
-                // it observes (`Midframe::drain_completed`, at the top of this
+                // it observes (`Presenting::drain_mid`, at the top of this
                 // loop): it looks at every condvar timeout then.
                 let observing = midframe_on(host) && !p.mid.observe.is_empty();
                 match anchor_wait(took, most, observing, fence_event.zip(wake_event)) {
@@ -4908,6 +4943,23 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+
+    /// A picture's end on the card's clock is placed that many ticks before
+    /// the clock's reading, at the queue's rate; without a usable timestamp
+    /// it is placed when it was seen.
+    #[test]
+    fn a_pictures_end_on_the_card_is_placed_by_the_queues_clock() {
+        let now = Instant::now();
+        let hz = 10_000_000; // 10 MHz: 10,000 ticks a millisecond.
+        let clock = Some((1_000_000, hz));
+        // 25 ms before the clock's reading.
+        let at = super::on_cpu_clock(now, Some(1_000_000 - 250_000), clock);
+        assert_eq!(now.duration_since(at), Duration::from_millis(25));
+        assert_eq!(super::on_cpu_clock(now, Some(1_000_000), clock), now);
+        for (end, clock) in [(None, clock), (Some(0), clock), (Some(1_000_001), clock), (Some(5), None), (Some(5), Some((10, 0)))] {
+            assert_eq!(super::on_cpu_clock(now, end, clock), now, "{end:?} {clock:?}");
+        }
     }
 
     #[test]

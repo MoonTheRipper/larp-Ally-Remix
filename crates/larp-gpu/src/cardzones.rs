@@ -188,6 +188,39 @@ struct Stamps {
     count: u32,
 }
 
+/// One timestamp at the end of a list of the layer's own, read back once
+/// the list has run, with or without the sums: when frame generation's
+/// midframe pacing put a picture into the window on the card's clock
+/// (`crate::dlssfg`), which the fence's completion, seen by a thread that
+/// looks when it wakes, does not tell.
+pub(crate) struct EndStamp(Stamps);
+
+// SAFETY: a query heap and a buffer (free-threaded) and the buffer's
+// mapping, read only by its owner.
+unsafe impl Send for EndStamp {}
+
+impl EndStamp {
+    pub(crate) fn new() -> Option<Self> {
+        stamps(1).map(Self)
+    }
+
+    /// At the end of `list`, open: the timestamp, and its read-back.
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: an open list and our own heap and buffer.
+        unsafe {
+            list.EndQuery(&self.0.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            list.ResolveQueryData(&self.0.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, &self.0.back, 0);
+        }
+    }
+
+    /// The timestamp of the list's last run, once it has run.
+    pub(crate) fn read(&self) -> u64 {
+        // SAFETY: the buffer's mapping, live with it, written by the card
+        // only while the list runs.
+        unsafe { self.0.at.read_volatile() }
+    }
+}
+
 /// A place in a list where its work became another kind.
 struct Mark {
     scope: Option<&'static str>,
