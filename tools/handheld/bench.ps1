@@ -215,11 +215,15 @@ $runName = $null
 $worldAt = $null
 $warm = $false
 $lastPress = -100
+$gaveUp = $null
 while ($clock.Elapsed.TotalSeconds -lt $MaxLoadSeconds) {
     Start-Sleep -Seconds 5
     if ($runnerProc.HasExited) { break }
     if (-not $runName) {
         $runName = @(Get-ChildItem -LiteralPath $runsRoot -Directory | ForEach-Object Name | Where-Object { $before -notcontains $_ } | Sort-Object) | Select-Object -Last 1
+        # The runner makes the folder within seconds of starting; a runner
+        # that has not by now is stuck before larp starts.
+        if (-not $runName -and $clock.Elapsed.TotalSeconds -ge 120) { $gaveUp = 'the runner made no run folder in 120 s'; break }
         if (-not $runName) { continue }
     }
     if (-not (Test-Path -LiteralPath (Join-Path $runsRoot "$runName\play.log"))) { continue }
@@ -227,6 +231,8 @@ while ($clock.Elapsed.TotalSeconds -lt $MaxLoadSeconds) {
     $snap = Join-Path $runsRoot "$runName\scrubbed"
     $lines = @(Read-Lines @((Join-Path $snap 'play.snapshot.log'), (Join-Path $snap 'play.snapshot.log.err')))
     if (Get-WorldStart $lines) { $worldAt = $clock.Elapsed.TotalSeconds; break }
+    # A removed device or a stop at startup never reaches the world.
+    if (@($lines | Where-Object { $_ -match 'device removal|device removed|so larp stops here' }).Count) { $gaveUp = 'the GPU device was lost or never made'; break }
     if (-not $warm) { $warm = [bool](@($lines | Where-Object { $_ -match 'startup warmup complete' }).Count) }
     if ($warm -and $clock.Elapsed.TotalSeconds - $lastPress -ge 10) {
         $window = Get-GameWindow
@@ -241,13 +247,26 @@ if ($null -ne $worldAt) {
     Write-Host ("[$Label] in the world after {0:F0} s; measuring" -f $worldAt)
     # The world was seen within the last poll: settle and measure, with a margin.
     Start-Sleep -Seconds ($SettleSeconds + $MeasureSeconds + 15)
+} elseif ($gaveUp) {
+    Write-Host "[$Label] gave up: $gaveUp"
 } else {
     Write-Host "[$Label] no world within $MaxLoadSeconds s"
 }
 Close-Game
-$null = $runnerProc.WaitForExit(($hardStop + 60) * 1000)
+if ($null -ne $worldAt) {
+    $null = $runnerProc.WaitForExit(($hardStop + 60) * 1000)
+} elseif (-not $runnerProc.WaitForExit(90000)) {
+    # No world: a hung larp or runner would otherwise hold the run until the
+    # hard stop. The runner then scrubs nothing, so the last snapshot stands in.
+    if ($runName) { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -Snapshot | Out-Null }
+    & taskkill.exe /PID $runnerProc.Id /T /F | Out-Null
+    Write-Host "[$Label] ended the runner and what it started"
+}
 $null = [LarpBench.Native]::SetThreadExecutionState([uint32]'0x80000000')
 
 if (-not $runName) { throw 'no run folder appeared' }
 $dir = Join-Path $runsRoot "$runName\scrubbed"
-Write-Report $runName @(Read-Lines @((Join-Path $dir 'play.log'), (Join-Path $dir 'play.log.err'))) $Label $Set
+$base = if (Test-Path -LiteralPath (Join-Path $dir 'play.log')) { 'play' } else { 'play.snapshot' }
+Write-Report $runName @(Read-Lines @((Join-Path $dir "$base.log"), (Join-Path $dir "$base.log.err"))) $Label $Set
+# A run with no world fails, so a series can stop rather than run on a lost device.
+if ($null -eq $worldAt) { exit 2 }
