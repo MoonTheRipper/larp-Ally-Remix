@@ -186,6 +186,11 @@ if ($Package) {
 if (-not $vars.Contains('LARP_CACHE_DIR')) { $vars['LARP_CACHE_DIR'] = Join-Path $devRoot 'cache' }
 if (-not $vars.Contains('LARP_DATA_DIR')) { $vars['LARP_DATA_DIR'] = Join-Path $devRoot 'data' }
 foreach ($key in 'LARP_CACHE_DIR', 'LARP_DATA_DIR') { New-Item -ItemType Directory -Force -Path $vars[$key] | Out-Null }
+# Frame generation's own picture halfway through the next frame's work on
+# the card, not behind all of it: at 12 frames a second on the handheld,
+# off put the title's picture 5 ms before the generated one and 75 ms after
+# it; on, 26-38 ms each way. Nothing while frame generation is off.
+if (-not $vars.Contains('LARP_FG_MIDFRAME')) { $vars['LARP_FG_MIDFRAME'] = '1' }
 
 if ($ScrubFile) {
     if (-not (Test-Path -LiteralPath $ScrubFile -PathType Leaf)) { throw "-ScrubFile: no such file" }
