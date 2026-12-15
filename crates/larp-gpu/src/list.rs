@@ -236,6 +236,17 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Before the title's barrier, clear or copy in `this`: its part of the
+/// list's start, when the card's time is summed ([`crate::cardzones::start_part`]).
+#[inline(always)]
+fn start_part(this: This, part: &'static str) {
+    if crate::cardzones::on()
+        && let Some(list) = host_list(this)
+    {
+        crate::cardzones::start_part(list, part);
+    }
+}
+
 /// All the host lists a closed title list was recorded into, in order: its
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
@@ -1326,6 +1337,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    start_part(this, crate::cardzones::START_BARRIERS);
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1495,6 +1507,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+    start_part(this, crate::cardzones::START_COPIES);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1521,6 +1534,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    start_part(this, crate::cardzones::START_COPIES);
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1580,6 +1594,7 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
+    start_part(this, crate::cardzones::START_COPIES);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1983,6 +1998,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
+    start_part(this, crate::cardzones::START_COPIES);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -2049,6 +2065,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    start_part(this, crate::cardzones::START_CLEARS);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -2099,6 +2116,7 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    start_part(this, crate::cardzones::START_CLEARS);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
@@ -2904,6 +2922,7 @@ extern "system" fn wait_value64(
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
+    start_part(this, crate::cardzones::START_BARRIERS);
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     if count > 0 {

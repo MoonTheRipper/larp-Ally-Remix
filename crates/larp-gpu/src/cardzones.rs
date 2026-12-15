@@ -354,6 +354,30 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
+/// The parts of a list's start ([`START`]) by what the title records there
+/// before its first draw or dispatch ([`start_part`]).
+pub(crate) const START_BARRIERS: &str = "list start: barriers";
+pub(crate) const START_CLEARS: &str = "list start: clears";
+pub(crate) const START_COPIES: &str = "list start: copies";
+
+/// Before a barrier, a clear or a copy (`part`, one of the `START_*`
+/// names) the title records into `list`: while the list is still at its
+/// start, a mark for that part, so the start's time is told apart by what
+/// ran there. Later in a list such work stays in the stretch of the draw or
+/// dispatch before it.
+#[inline(always)]
+pub(crate) fn start_part(list: &HostList, part: &'static str) {
+    if !on() {
+        return;
+    }
+    let scope = SCOPE.get();
+    let key_of = |name: &'static str| (name.as_ptr() as u64 ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
+    let now = list.zones.key.load(Ordering::Relaxed);
+    if [START, START_BARRIERS, START_CLEARS, START_COPIES].into_iter().any(|n| key_of(n) == now) {
+        own(list, part);
+    }
+}
+
 /// A mark of `zones`, the marks of `list`, open.
 fn marked(
     list: &ID3D12GraphicsCommandList,
