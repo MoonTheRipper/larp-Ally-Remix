@@ -191,6 +191,11 @@ foreach ($key in 'LARP_CACHE_DIR', 'LARP_DATA_DIR') { New-Item -ItemType Directo
 # off put the title's picture 5 ms before the generated one and 75 ms after
 # it; on, 26-38 ms each way. Nothing while frame generation is off.
 if (-not $vars.Contains('LARP_FG_MIDFRAME')) { $vars['LARP_FG_MIDFRAME'] = '1' }
+# The alias pool's targets with memory of their own: UMA shares it by
+# default, which makes the layer zero discarded targets (1.7-1.8 ms a frame
+# here). Off, alternating runs at the bench spot took 62.9 and 64.0 ms a
+# frame against 64.2 and 64.9; the handheld's ~17 GB budget has the room.
+if (-not $vars.Contains('LARP_ALIAS_SHARE')) { $vars['LARP_ALIAS_SHARE'] = '0' }
 
 if ($ScrubFile) {
     if (-not (Test-Path -LiteralPath $ScrubFile -PathType Leaf)) { throw "-ScrubFile: no such file" }
