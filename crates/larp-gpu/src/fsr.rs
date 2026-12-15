@@ -432,6 +432,22 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
     }
 }
 
+/// Logs the size the title renders at and upscales to, at its first dispatch
+/// and whenever either changes: the context's size is only the largest a
+/// dispatch may use, and the frame's cost follows this one.
+fn note_render_size(render: [u32; 2], upscale: [u32; 2]) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let packed = |s: [u32; 2]| (u64::from(s[0] & 0xFFFF) << 16) | u64::from(s[1] & 0xFFFF);
+    let now = (packed(render) << 32) | packed(upscale);
+    if LAST.swap(now, Relaxed) != now {
+        tracing::info!(
+            render = format_args!("{}x{}", render[0], render[1]),
+            upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+            "FSR: the title's dispatch size changed"
+        );
+    }
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -441,6 +457,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    note_render_size(title.render, title.upscale);
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
