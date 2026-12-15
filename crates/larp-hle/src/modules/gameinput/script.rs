@@ -444,6 +444,164 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
     }
 }
 
+/// Pad slot 0 as a recording keeps it: buttons, then sticks (left x, y,
+/// right x, y) and triggers (left, right) in twentieths, so a resting
+/// stick's noise is no change.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Kept {
+    buttons: u32,
+    axes: [i32; 6],
+}
+
+fn twentieths(v: f32) -> i32 {
+    // Within -20..=20 after the clamp: the cast cannot truncate.
+    (v.clamp(-1.0, 1.0) * 20.0).round() as i32
+}
+
+impl Kept {
+    fn of(pad: PadState) -> Self {
+        Self {
+            buttons: pad.buttons,
+            axes: [
+                pad.left_x,
+                pad.left_y,
+                pad.right_x,
+                pad.right_y,
+                pad.left_trigger,
+                pad.right_trigger,
+            ]
+            .map(twentieths),
+        }
+    }
+}
+
+/// The script steps, at `when`, that take a pad from `was` to `now`.
+fn changes(when: &str, was: Kept, now: Kept) -> Vec<String> {
+    let level = |v: i32| v as f32 / 20.0;
+    let mut steps = Vec::new();
+    for &(name, bit) in &BUTTONS {
+        match (was.buttons & bit != 0, now.buttons & bit != 0) {
+            (false, true) => steps.push(format!("{when} down {name}")),
+            (true, false) => steps.push(format!("{when} up {name}")),
+            _ => {}
+        }
+    }
+    for side in 0..2 {
+        let (x, y) = (2 * side, 2 * side + 1);
+        if (was.axes[x], was.axes[y]) != (now.axes[x], now.axes[y]) {
+            let (x, y) = (level(now.axes[x]), level(now.axes[y]));
+            steps.push(format!("{when} stick {} {x} {y}", side_name(side)));
+        }
+        let t = 4 + side;
+        if was.axes[t] != now.axes[t] {
+            steps.push(format!("{when} trigger {} {}", side_name(side), level(now.axes[t])));
+        }
+    }
+    steps
+}
+
+/// The host's input, with pad slot 0 written down as `LARP_INPUT_SCRIPT`
+/// steps: `i` steps once the title has its input, process seconds before.
+struct Recorded {
+    host: Box<dyn Source>,
+    started: Instant,
+    out: std::io::BufWriter<std::fs::File>,
+    last: Kept,
+}
+
+impl Recorded {
+    fn note(&mut self, now: Kept) {
+        if now == self.last {
+            return;
+        }
+        let at = Instant::now();
+        let when = match larp_gpu::pipeline::input_given_at() {
+            Some(given) => format!("i{:.2}s", at.saturating_duration_since(given).as_secs_f64()),
+            None => format!("{:.2}s", at.saturating_duration_since(self.started).as_secs_f64()),
+        };
+        let mut lines = changes(&when, self.last, now).join("\n");
+        lines.push('\n');
+        self.last = now;
+        use std::io::Write;
+        // Flushed at once: the recording must survive the process ending.
+        if let Err(e) = self.out.write_all(lines.as_bytes()).and_then(|()| self.out.flush()) {
+            tracing::warn!(%e, "input recording: a step was not written");
+        }
+    }
+}
+
+impl Source for Recorded {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        let pad = self.host.pad(slot);
+        if slot == 0 {
+            self.note(pad.map(Kept::of).unwrap_or_default());
+        }
+        pad
+    }
+    fn keys(&mut self) -> Vec<super::KeyState> {
+        self.host.keys()
+    }
+    fn rumbler(&self) -> super::Rumbler {
+        self.host.rumbler()
+    }
+}
+
+/// The host's input, recorded to the file `LARP_LOG_INPUT` names as a
+/// script `LARP_INPUT_SCRIPT` plays back; the host's alone when it is unset
+/// or the file cannot be made.
+pub(super) fn record(host: Box<dyn Source>) -> Box<dyn Source> {
+    let Some(path) = std::env::var_os("LARP_LOG_INPUT").filter(|p| !p.is_empty()) else {
+        return host;
+    };
+    let path = std::path::PathBuf::from(path);
+    match std::fs::File::create(&path) {
+        Ok(file) => {
+            tracing::info!(path = %path.display(), "input recording: pad slot 0 is written down as script steps");
+            let mut out = std::io::BufWriter::new(file);
+            use std::io::Write;
+            let _ = writeln!(out, "# Recorded pad slot 0: `i` steps count from when the title got its input.");
+            Box::new(Recorded { host, started: process_start(), out, last: Kept::default() })
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), %e, "input recording: file not made, nothing is recorded");
+            host
+        }
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::{A, B, Kept, What, When, changes, parse};
+    use std::time::Duration;
+
+    /// What a recording writes is a script that plays the same changes back.
+    #[test]
+    fn a_recording_reads_back_as_the_same_steps() {
+        let rest = Kept::default();
+        let moved = Kept { buttons: A | B, axes: [20, -10, 0, 1, 20, 0] };
+        let text = changes("i1.25s", rest, moved).join("\n");
+        let steps = parse(&text).expect("a recording is a valid script");
+        let at = When::Input(Duration::from_millis(1250));
+        let whats: Vec<What> = steps.iter().inspect(|s| assert_eq!(s.when, at)).map(|s| s.what).collect();
+        assert_eq!(
+            whats,
+            [
+                What::Down(A),
+                What::Down(B),
+                What::Stick(0, 1.0, -0.5),
+                What::Trigger(0, 1.0),
+                What::Stick(1, 0.0, 0.05),
+            ]
+        );
+        // Back at rest: the buttons go up and the sticks are handed back.
+        let back = parse(&changes("2s", moved, rest).join("\n")).expect("valid");
+        assert!(back.contains(&super::Step { when: When::Seconds(Duration::from_secs(2)), what: What::Up(A) }));
+        assert!(back.contains(&super::Step { when: When::Seconds(Duration::from_secs(2)), what: What::Stick(0, 0.0, 0.0) }));
+        // No change, no step.
+        assert!(changes("3s", moved, moved).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
