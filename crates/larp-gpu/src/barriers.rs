@@ -1695,8 +1695,12 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Option<BatchScratch>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The bytes of [`zero_texels`].
-const ZERO_TEXELS: u64 = 8 << 20;
+/// The bytes of [`zero_texels`]: few enough to stay in the card's cache
+/// across the copies of a texture, so a copy's reads of them cost no
+/// memory traffic (a Radeon 890M's L2 is 2 MB; 8 MB took 0.1–0.4 ms a
+/// frame more there). A row of a 16384-texel texture of 16 bytes a texel
+/// (256 KB) still fits.
+const ZERO_TEXELS: u64 = 1 << 20;
 
 /// [`ZERO_TEXELS`] bytes of zeros in the card's memory, the source of
 /// [`copy_zeros`]: a committed buffer as the system made it, which nothing
@@ -3256,8 +3260,10 @@ mod tests {
     #[test]
     fn boxes_of_zeros_cover_a_subresource_once() {
         // 3840x2160 and 160x90x128 of 8 bytes a texel, one row past a
-        // buffer, slices larger than it, and a single texel.
-        for (height, depth, pitch) in [(2160, 1, 30720), (90, 128, 1280), (1025, 1, 8192), (1100, 3, 8192), (1, 1, 256)] {
+        // buffer, slices larger than it, a single texel, and rows of a
+        // 16384-texel texture of 16 bytes a texel.
+        let past = (ZERO_TEXELS / 8192) as u32 + 1;
+        for (height, depth, pitch) in [(2160, 1, 30720), (90, 128, 1280), (past, 1, 8192), (1100, 3, 8192), (1, 1, 256), (9, 2, 262_144)] {
             let mut seen = vec![0u8; (height * depth) as usize];
             for [y, z, rows, slices] in zero_boxes(height, depth, pitch) {
                 assert!(u64::from(rows) * u64::from(slices) * u64::from(pitch) <= ZERO_TEXELS);
@@ -3269,8 +3275,11 @@ mod tests {
             }
             assert!(seen.iter().all(|&n| n == 1), "{height} rows, {depth} slices of {pitch} bytes a row");
         }
-        assert_eq!(zero_boxes(2160, 1, 30720).count(), 8);
-        assert_eq!(zero_boxes(90, 128, 1280).count(), 2);
+        // As many rows, or whole slices, as the buffer holds a box.
+        let rows = (ZERO_TEXELS / 30720) as usize;
+        assert_eq!(zero_boxes(2160, 1, 30720).count(), 2160_usize.div_ceil(rows));
+        let slices = (ZERO_TEXELS / (90 * 1280)) as usize;
+        assert_eq!(zero_boxes(90, 128, 1280).count(), 128_usize.div_ceil(slices));
     }
 
     /// Every texture dimension the allocator places a render target in has
