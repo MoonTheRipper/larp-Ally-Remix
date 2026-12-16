@@ -284,7 +284,14 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `LARP_SHADER_OPT`:
-/// - unset: the established passes (`127`); handle hoisting is opt-in.
+/// - unset: the established passes (`127`); handle hoisting is opt-in. On an
+///   AMD card under Windows ([`WINDOWS_AMD_DEFAULTS`]) loop-invariant motion
+///   too (`383`): AMD's compiler leaves invariants inside a large loop where
+///   the program then holds wave-uniform values in VGPRs and reads them back
+///   on every edge. On a Radeon 890M the heaviest lighting compute program at
+///   the handheld bench spot went from 5.7 to 4.4 ms a frame (another lost
+///   0.15 ms) and the frame on the card from 64.4 to 63.4 ms (medians of two
+///   runs each, alternated).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -306,8 +313,19 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| asked_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()));
+    asked.unwrap_or_else(|| default_shader_opt(lower::host_is_amd(), on_wine()))
+}
+
+/// The passes [`shader_opt`] runs when `LARP_SHADER_OPT` does not say: the
+/// established ones, with loop-invariant motion on an AMD card under Windows.
+fn default_shader_opt(is_amd: bool, on_wine: bool) -> u32 {
+    if windows_switch_for(None, is_amd, on_wine) {
+        bitcode::opt::DEFAULT | bitcode::opt::LICM
+    } else {
+        bitcode::opt::DEFAULT
+    }
 }
 
 /// Whether mesh primitive exports strip edge flags from their vertex indices.
@@ -370,20 +388,22 @@ fn parse_shader_number(value: Option<&str>) -> Option<u128> {
 /// established passes, at any width (a past-`u128::MAX` value truncates
 /// the same way, rather than saturating to all-ones).
 fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let Some((digits, radix)) = shader_number_digits(value) else {
-        return bitcode::opt::DEFAULT;
-    };
+    asked_shader_opt(value).unwrap_or(bitcode::opt::DEFAULT)
+}
+
+/// [`parse_shader_opt`] without its fallback: `None` when the value is unset
+/// or unreadable, so the host's default applies ([`default_shader_opt`]).
+fn asked_shader_opt(value: Option<&str>) -> Option<u32> {
+    let (digits, radix) = shader_number_digits(value)?;
     if digits.is_empty() {
-        return bitcode::opt::DEFAULT;
+        return None;
     }
     let mut low: u32 = 0;
     for c in digits.chars() {
-        let Some(d) = c.to_digit(radix) else {
-            return bitcode::opt::DEFAULT;
-        };
+        let d = c.to_digit(radix)?;
         low = low.wrapping_mul(radix).wrapping_add(d);
     }
-    low & bitcode::opt::ALL
+    Some(low & bitcode::opt::ALL)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -2187,6 +2207,24 @@ mod windows_amd_default_tests {
             assert!(!switch(Some(value), false, false), "{value:?}");
             assert!(switch(Some(value), true, false), "{value:?}");
         }
+    }
+
+    /// Loop-invariant motion is a default pass on an AMD card under Windows
+    /// only; elsewhere the established passes stay. A readable
+    /// `LARP_SHADER_OPT` decides on any host; an unreadable one leaves the
+    /// host's default.
+    #[test]
+    fn licm_is_a_default_pass_on_amd_windows_only() {
+        use super::bitcode::opt::{DEFAULT, LICM};
+        assert_eq!(super::default_shader_opt(true, false), DEFAULT | LICM);
+        assert_eq!(super::default_shader_opt(false, false), DEFAULT);
+        assert_eq!(super::default_shader_opt(true, true), DEFAULT);
+        assert_eq!(super::default_shader_opt(false, true), DEFAULT);
+        assert_eq!(super::asked_shader_opt(Some("127")), Some(DEFAULT));
+        assert_eq!(super::asked_shader_opt(Some("0")), Some(0));
+        assert_eq!(super::asked_shader_opt(None), None);
+        assert_eq!(super::asked_shader_opt(Some("")), None);
+        assert_eq!(super::asked_shader_opt(Some("invalid")), None);
     }
 
     /// AMD's native-Windows translator defaults are on, for an AMD card only:
