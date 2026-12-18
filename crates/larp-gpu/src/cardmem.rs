@@ -528,8 +528,8 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`), as far as is known
-/// now: on a UMA host (its card memory is the system's), on a card whose
-/// budget is under [`share_under`], and from the first placement of the pool
+/// now: on a card whose budget is under [`share_under`] (a UMA host's too:
+/// its budget is held to the RAM left), and from the first placement of the pool
 /// whose members need it ([`share_pool_of`]). Sharing saves memory and
 /// nothing else, so a card with room keeps a host copy of its own for each
 /// resource. `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or
@@ -552,19 +552,15 @@ fn by_card() -> Option<&'static str> {
         return why;
     }
     let asked = share_asked();
-    // The look at the system is taken only when nothing above it decides.
-    let uma = asked.is_none() && crate::host::is_uma_if_ready();
-    let budget = if asked.is_none() && !uma { figures().map(|f| f.budget) } else { None };
-    let decision = share_decision(asked, uma, budget, crate::host::on_wine())?;
+    // The look at the system is taken only when the override does not decide.
+    let budget = if asked.is_none() { figures().map(|f| f.budget) } else { None };
+    let decision = share_decision(asked, budget, crate::host::on_wine())?;
     *DECIDED.get_or_init(|| {
         match decision.source {
             ShareSource::Override => tracing::info!(
                 "alias pool: host memory sharing {} (LARP_ALIAS_SHARE set)",
                 if decision.share { "on" } else { "off" }
             ),
-            ShareSource::Uma => {
-                tracing::info!("alias pool: host memory sharing on (UMA host); LARP_ALIAS_SHARE=0 turns it off");
-            }
             ShareSource::Budget { budget, threshold } => tracing::info!(
                 "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}){}; \
                  LARP_ALIAS_SHARE=1 or 0 sets it",
@@ -639,8 +635,6 @@ fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> 
 enum ShareSource {
     /// `LARP_ALIAS_SHARE`.
     Override,
-    /// The host is UMA.
-    Uma,
     /// The card's budget against the threshold, both in bytes.
     Budget { budget: u64, threshold: u64 },
 }
@@ -651,7 +645,6 @@ impl ShareSource {
     fn why(self) -> &'static str {
         match self {
             ShareSource::Override => "LARP_ALIAS_SHARE",
-            ShareSource::Uma => "the card's memory is the system's",
             ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
             ShareSource::Budget { .. } => "the card's budget is under 10 GB",
         }
@@ -665,15 +658,14 @@ struct ShareDecision {
     source: ShareSource,
 }
 
-/// [`share_pool`]'s rule, in the order it applies: the override, then a UMA
-/// host, then the card's `budget` against [`share_under`]. `None` when only
-/// the budget could decide and there are no figures yet.
-fn share_decision(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: bool) -> Option<ShareDecision> {
+/// [`share_pool`]'s rule, in the order it applies: the override, then the
+/// card's `budget` against [`share_under`], a UMA host's as any other's: on
+/// a UMA host with a budget over the line, memory of their own each cost no
+/// RAM it was short of and saved about 1 ms a frame (a 24 GB handheld). `None`
+/// when only the budget could decide and there are no figures yet.
+fn share_decision(asked: Option<bool>, budget: Option<u64>, wine: bool) -> Option<ShareDecision> {
     if let Some(share) = asked {
         return Some(ShareDecision { share, source: ShareSource::Override });
-    }
-    if uma {
-        return Some(ShareDecision { share: true, source: ShareSource::Uma });
     }
     let budget = budget?;
     let threshold = share_under(wine);
@@ -979,59 +971,67 @@ mod tests {
     }
 
     /// What [`share_decision`] answers for a card's budget.
-    fn shares(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: bool) -> Option<bool> {
-        share_decision(asked, uma, budget, wine).map(|d| d.share)
+    fn shares(asked: Option<bool>, budget: Option<u64>, wine: bool) -> Option<bool> {
+        share_decision(asked, budget, wine).map(|d| d.share)
     }
 
     #[test]
     fn alias_pool_shares_below_16_gib_under_wine_and_below_10_gib_natively() {
         let gib = |n: u64| n << 30;
         // Wine: a 12 GiB card (a budget near 10.3 GB, then a full 12) shares.
-        assert_eq!(shares(None, false, Some(gib(10) + (300 << 20)), true), Some(true));
-        assert_eq!(shares(None, false, Some(gib(12)), true), Some(true));
-        assert_eq!(shares(None, false, Some(gib(16) - 1), true), Some(true));
+        assert_eq!(shares(None, Some(gib(10) + (300 << 20)), true), Some(true));
+        assert_eq!(shares(None, Some(gib(12)), true), Some(true));
+        assert_eq!(shares(None, Some(gib(16) - 1), true), Some(true));
         // Wine: a 16 GB card's budget is under its size (about 15 GiB): shares.
-        assert_eq!(shares(None, false, Some(gib(15) + (512 << 20)), true), Some(true));
+        assert_eq!(shares(None, Some(gib(15) + (512 << 20)), true), Some(true));
         // Wine: a budget of 16 GiB and larger does not (a 24 GB card).
-        assert_eq!(shares(None, false, Some(gib(16)), true), Some(false));
-        assert_eq!(shares(None, false, Some(gib(24)), true), Some(false));
+        assert_eq!(shares(None, Some(gib(16)), true), Some(false));
+        assert_eq!(shares(None, Some(gib(24)), true), Some(false));
         // Native: 12 GiB does not; the 10 GiB line is as it was.
-        assert_eq!(shares(None, false, Some(gib(12)), false), Some(false));
-        assert_eq!(shares(None, false, Some(gib(10)), false), Some(false));
-        assert_eq!(shares(None, false, Some(gib(10) - 1), false), Some(true));
-        assert_eq!(shares(None, false, Some(gib(8)), false), Some(true));
+        assert_eq!(shares(None, Some(gib(12)), false), Some(false));
+        assert_eq!(shares(None, Some(gib(10)), false), Some(false));
+        assert_eq!(shares(None, Some(gib(10) - 1), false), Some(true));
+        assert_eq!(shares(None, Some(gib(8)), false), Some(true));
         // No figures and nothing else to go by: undecided.
-        assert_eq!(shares(None, false, None, true), None);
-        assert_eq!(shares(None, false, None, false), None);
+        assert_eq!(shares(None, None, true), None);
+        assert_eq!(shares(None, None, false), None);
     }
 
     #[test]
-    fn alias_pool_override_wins_both_ways_and_uma_always_shares() {
+    fn alias_pool_override_wins_both_ways() {
         let gib = |n: u64| n << 30;
         for wine in [false, true] {
             for budget in [None, Some(gib(8)), Some(gib(12)), Some(gib(24))] {
                 // Asked on or off, whatever the card, the host or the figures.
-                assert_eq!(shares(Some(true), false, budget, wine), Some(true), "{wine} {budget:?}");
-                assert_eq!(shares(Some(false), false, budget, wine), Some(false), "{wine} {budget:?}");
-                assert_eq!(shares(Some(false), true, budget, wine), Some(false), "{wine} {budget:?}");
-                // A UMA host shares, with or without figures, however large.
-                assert_eq!(shares(None, true, budget, wine), Some(true), "{wine} {budget:?}");
+                assert_eq!(shares(Some(true), budget, wine), Some(true), "{wine} {budget:?}");
+                assert_eq!(shares(Some(false), budget, wine), Some(false), "{wine} {budget:?}");
             }
         }
     }
 
     #[test]
+    fn a_uma_host_shares_by_its_budget_as_a_card_does() {
+        let mb = |n: u64| n << 20;
+        // A 24 GB handheld on Windows: a budget of 11407 MB is over the
+        // 10 GiB line, so its pool's members get memory of their own.
+        assert_eq!(shares(None, Some(mb(11407)), false), Some(false));
+        // A 16 GB one under Wine (a budget under 16 GiB) still shares, as a
+        // UMA host with a budget under 10 GiB does natively.
+        assert_eq!(shares(None, Some(mb(11407)), true), Some(true));
+        assert_eq!(shares(None, Some(mb(7000)), false), Some(true));
+    }
+
+    #[test]
     fn alias_pool_decision_names_what_decided_it() {
         let gib = |n: u64| n << 30;
-        let source = |asked, uma, budget, wine| share_decision(asked, uma, budget, wine).map(|d| d.source);
-        assert_eq!(source(Some(true), true, Some(gib(8)), true), Some(ShareSource::Override));
-        assert_eq!(source(None, true, Some(gib(24)), false), Some(ShareSource::Uma));
+        let source = |asked, budget, wine| share_decision(asked, budget, wine).map(|d| d.source);
+        assert_eq!(source(Some(true), Some(gib(8)), true), Some(ShareSource::Override));
         assert_eq!(
-            source(None, false, Some(gib(12)), true),
+            source(None, Some(gib(12)), true),
             Some(ShareSource::Budget { budget: gib(12), threshold: gib(16) })
         );
         assert_eq!(
-            source(None, false, Some(gib(12)), false),
+            source(None, Some(gib(12)), false),
             Some(ShareSource::Budget { budget: gib(12), threshold: gib(10) })
         );
     }
@@ -1064,16 +1064,13 @@ mod tests {
     #[test]
     fn a_sharing_decision_gives_its_reason_in_words() {
         let gib = |n: u64| n << 30;
-        let why = |asked, uma, budget, wine| {
-            share_decision(asked, uma, budget, wine).filter(|d| d.share).map(|d| d.source.why())
-        };
-        assert_eq!(why(Some(true), false, None, false), Some("LARP_ALIAS_SHARE"));
-        assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
-        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 10 GB"));
-        assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
+        let why = |asked, budget, wine| share_decision(asked, budget, wine).filter(|d| d.share).map(|d| d.source.why());
+        assert_eq!(why(Some(true), None, false), Some("LARP_ALIAS_SHARE"));
+        assert_eq!(why(None, Some(gib(8)), false), Some("the card's budget is under 10 GB"));
+        assert_eq!(why(None, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
         // No reason where it does not share: the need of a placement may give one.
-        assert_eq!(why(None, false, Some(gib(12)), false), None);
-        assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
+        assert_eq!(why(None, Some(gib(12)), false), None);
+        assert_eq!(why(Some(false), Some(gib(8)), true), None);
     }
 
     const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
